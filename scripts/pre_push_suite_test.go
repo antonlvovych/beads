@@ -20,11 +20,12 @@ type prePushSuiteRun struct {
 	out     string
 	bazel   string
 	make    string
+	gitEnv  string
 	exitErr error
 }
 
 // runPrePushSuite runs the suite with fake bazel and make that log their
-// arguments. announce is what the fake `bazel info --announce_rc` prints to
+// arguments and the GIT_* variables they inherit. announce is what the fake `bazel info --announce_rc` prints to
 // stderr; bazel "missing" points BAZEL at a path that does not exist.
 func runPrePushSuite(t *testing.T, bazel, announce string, env ...string) prePushSuiteRun {
 	t.Helper()
@@ -32,6 +33,7 @@ func runPrePushSuite(t *testing.T, bazel, announce string, env ...string) prePus
 	dir := t.TempDir()
 	bazelLog := filepath.Join(dir, "bazel.log")
 	makeLog := filepath.Join(dir, "make.log")
+	gitEnvLog := filepath.Join(dir, "git-env.log")
 	writeExecutable := func(name, body string) string {
 		path := filepath.Join(dir, name)
 		if err := os.WriteFile(path, []byte("#!/usr/bin/env bash\n"+body), 0o755); err != nil {
@@ -39,10 +41,12 @@ func runPrePushSuite(t *testing.T, bazel, announce string, env ...string) prePus
 		}
 		return path
 	}
-	fakeBazel := writeExecutable("bazel", `if [ "$1" = info ]; then printf '%s\n' "$FAKE_ANNOUNCE" >&2; echo release 9; exit 0; fi
+	fakeBazel := writeExecutable("bazel", `env | grep '^GIT_' | sort >>"`+gitEnvLog+`"
+if [ "$1" = info ]; then printf '%s\n' "$FAKE_ANNOUNCE" >&2; echo release 9; exit 0; fi
 printf '%s\n' "$*" >>"`+bazelLog+`"
 `)
-	fakeMake := writeExecutable("make", `printf '%s\n' "$*" >>"`+makeLog+`"
+	fakeMake := writeExecutable("make", `env | grep '^GIT_' | sort >>"`+gitEnvLog+`"
+printf '%s\n' "$*" >>"`+makeLog+`"
 `)
 	if bazel == "missing" {
 		fakeBazel = filepath.Join(dir, "no-such-bazel")
@@ -62,7 +66,7 @@ printf '%s\n' "$*" >>"`+bazelLog+`"
 		data, _ := os.ReadFile(path)
 		return strings.TrimSpace(string(data))
 	}
-	return prePushSuiteRun{out: string(out), bazel: read(bazelLog), make: read(makeLog), exitErr: err}
+	return prePushSuiteRun{out: string(out), bazel: read(bazelLog), make: read(makeLog), gitEnv: read(gitEnvLog), exitErr: err}
 }
 
 const announceWithExecutor = `INFO: Reading rc options for 'info' from /home/u/.bazelrc:
@@ -124,6 +128,44 @@ func TestPrePushSuiteGoFallbackIsAnnounced(t *testing.T) {
 				if !strings.Contains(run.out, want) {
 					t.Errorf("go fallback banner lacks %q:\n%s", want, run.out)
 				}
+			}
+		})
+	}
+}
+
+// Git exports GIT_DIR (the worktree's admin directory, from a linked
+// worktree), GIT_WORK_TREE and GIT_INDEX_FILE into hooks. A test that makes
+// its own repository with `git init` inherits them and writes into the
+// pushing repository instead: core.bare=true, a test identity in its config,
+// and "init" commits on the pushed branch. The suite must not pass them on,
+// in any mode, while leaving unrelated GIT_* settings alone.
+func TestPrePushSuiteScrubsGitRepositoryEnvironment(t *testing.T) {
+	hookEnv := []string{
+		"GIT_DIR=/repo/.git/worktrees/wt",
+		"GIT_WORK_TREE=/repo/wt",
+		"GIT_INDEX_FILE=/repo/.git/worktrees/wt/index",
+		"GIT_COMMON_DIR=/repo/.git",
+		"GIT_SSH_COMMAND=ssh -o BatchMode=yes",
+	}
+	for _, tc := range []struct {
+		name, bazel string
+		env         []string
+	}{
+		{"go fallback", "missing", nil},
+		{"bazel cache", "present", []string{"BD_PREPUSH_SUITE=cache"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run := runPrePushSuite(t, tc.bazel, announceWithoutExecutor, append(tc.env, hookEnv...)...)
+			if run.exitErr != nil {
+				t.Fatalf("suite failed: %v\n%s", run.exitErr, run.out)
+			}
+			for _, leaked := range []string{"GIT_DIR=", "GIT_WORK_TREE=", "GIT_INDEX_FILE=", "GIT_COMMON_DIR="} {
+				if strings.Contains(run.gitEnv, leaked) {
+					t.Errorf("suite child inherited %s\n%s", leaked, run.gitEnv)
+				}
+			}
+			if want := "GIT_SSH_COMMAND=ssh -o BatchMode=yes"; !strings.Contains(run.gitEnv, want) {
+				t.Errorf("suite child lost %q, which names no repository:\n%s", want, run.gitEnv)
 			}
 		})
 	}
