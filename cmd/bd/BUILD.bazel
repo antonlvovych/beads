@@ -894,6 +894,8 @@ go_test(
         "git_repo_template_test.go",
         "git_test_helpers_scope_test.go",
         "github_link_scope_test.go",
+        "github_pull_ids_test.go",
+        "github_push_assignee_test.go",
         "gitlab_integration_test.go",
         "gitlab_test.go",
         "global_identity_integration_test.go",
