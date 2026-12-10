@@ -56,12 +56,24 @@ func newGitHubIssuesServer(t *testing.T) *httptest.Server {
 			CreatedAt: &now, UpdatedAt: &now, HTMLURL: "https://github.com/acme/widgets/issues/2"},
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet || r.URL.Path != "/repos/acme/widgets/issues" {
+		if r.Method != http.MethodGet {
 			http.NotFound(w, r)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(issues)
+		switch r.URL.Path {
+		case "/repos/acme/widgets":
+			// Init reads the repository; its html_url is what makes the
+			// github.com issue URLs below this API's own, as GitHub (or a
+			// proxy in front of it) answers.
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": 77, "full_name": "acme/widgets", "html_url": "https://github.com/acme/widgets",
+			})
+		case "/repos/acme/widgets/issues":
+			_ = json.NewEncoder(w).Encode(issues)
+		default:
+			http.NotFound(w, r)
+		}
 	}))
 	t.Cleanup(server.Close)
 	return server

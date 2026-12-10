@@ -21,7 +21,9 @@ import (
 	"github.com/steveyegge/beads/internal/beads"
 	"github.com/steveyegge/beads/internal/config"
 	"github.com/steveyegge/beads/internal/configfile"
+	"github.com/steveyegge/beads/internal/debug"
 	"github.com/steveyegge/beads/internal/doltserver"
+	"github.com/steveyegge/beads/internal/doltversion"
 	"github.com/steveyegge/beads/internal/metrics"
 	"github.com/steveyegge/beads/internal/remedy"
 	"github.com/steveyegge/beads/internal/storage"
@@ -147,6 +149,11 @@ Bootstrap auto-detects the right action:
 If sync.remote points at a git repository, bootstrap verifies refs/dolt/data
 before cloning. Bootstrap exits non-zero when it cannot set up a database.
 
+Values starting with - in sync.remote or sync.git-remote are refused as invalid
+remote URLs: bd init returns an error naming the key; bd bootstrap restores a
+local backup or issues.jsonl when available, otherwise reports a blocked plan
+without contacting the remote.
+
 This is the recommended command for:
   • Setting up beads on a fresh clone
   • Recovering after moving to a new machine
@@ -192,6 +199,32 @@ Examples:
 			}
 		}
 
+		// GH#7034: a BEADS_DIR that names the project root of an initialized
+		// workspace is a slip for its .beads, not a place to set a database
+		// up. Discovery returns such a root as the workspace when it holds a
+		// config.yaml, a metadata.json or a database file of its own, and the
+		// refs/dolt/data branch below takes it as the target when discovery
+		// returns nothing. Either way the plan then ran against the root with
+		// the metadata of the workspace in the root's parent directory, if
+		// one was there, and created or cloned a database beside the real
+		// one. A config.json of the project's own in the root was loaded as
+		// legacy metadata and replaced by a metadata.json, by --dry-run too.
+		// Bootstrap refuses as every other command run there does, with the
+		// note that names the directory meant, ahead of discovery, the
+		// metadata load and the repair. The root pre-run has by then read
+		// the root's config.yaml and .env where discovery takes the root for
+		// a workspace; it writes nothing.
+		if workspace, slip := beads.ProjectRootNamedAsBeadsDir(os.Getenv("BEADS_DIR")); slip {
+			if jsonOutput {
+				if err := outputJSON(beadsDirAtProjectRootBootstrapPayload(os.Getenv("BEADS_DIR"), workspace)); err != nil {
+					return err
+				}
+				return SilentExit()
+			}
+			printNoDatabaseRefusal()
+			return SilentExit()
+		}
+
 		// Find beads directory
 		beadsDir := beads.FindBeadsDir()
 		if beadsDir == "" {
@@ -227,10 +260,10 @@ Examples:
 
 		if beadsDir == "" {
 			// Discovery passes over a .beads marked only by a legacy
-			// config.json or holding only a SQLite database. One in a format
-			// this build cannot open, or a historical SQLite workspace, is
-			// refused as that, not reported as no workspace.
-			if err := checkUndiscoveredWorkspaceFormat(); err != nil {
+			// config.json or holding only a SQLite database. A historical
+			// SQLite workspace is refused as that, not reported as no
+			// workspace.
+			if err := checkUndiscoveredForOpen(); err != nil {
 				return handleWorkspaceGuardError(err)
 			}
 			if jsonOutput {
@@ -260,7 +293,7 @@ Examples:
 		}
 		if cfg == nil {
 			cfg, err = findParentConfig(beadsDir)
-			if isUnsupportedWorkspaceFormat(err) || isLegacyUpgradeRefusal(err) {
+			if isLegacyUpgradeRefusal(err) {
 				// Admission's refusal of the ancestor, as bd prints it there:
 				// its metadata loaded, so there is nothing to fix or restore.
 				return handleWorkspaceGuardError(err)
@@ -424,6 +457,18 @@ func noWorkspaceBootstrapPayload() map[string]interface{} {
 	}
 }
 
+// beadsDirAtProjectRootBootstrapPayload is the --json form of the refusal for
+// a BEADS_DIR that names a project root, named, when the workspace is in the
+// .beads directory inside it, workspace (GH#7034). It is the no-workspace
+// payload, with a suggestion that names the directory meant in place of one
+// that says to run bd init.
+func beadsDirAtProjectRootBootstrapPayload(named, workspace string) map[string]interface{} {
+	payload := noWorkspaceBootstrapPayload()
+	payload["suggestion"] = "BEADS_DIR is set to " + remedy.PrintedValue(named) +
+		", which holds no beads workspace; set it to " + remedy.PrintedValue(workspace) + ", or unset it"
+	return payload
+}
+
 func requireBootstrapDoltBackend(cfg *configfile.Config, beadsDir string) error {
 	if err := validateConfiguredBackend(cfg, beadsDir); err != nil {
 		return err
@@ -531,17 +576,22 @@ func detectBootstrapPlan(beadsDir string, cfg *configfile.Config) BootstrapPlan 
 	// remember why so an unverifiable remote can become fatal only after local
 	// recovery is exhausted. With no sync.remote, auto-detect Dolt data on git
 	// origin instead.
-	syncRemote := resolveSyncRemote()
+	syncRemote, syncRemoteErr := resolveSyncRemoteChecked()
 	unusableRemoteReason, unusableRemoteURL := "", ""
-	if syncRemote != "" {
+	switch {
+	case syncRemoteErr != nil:
+		unusableRemoteReason = syncRemoteErr.Error()
+	case syncRemote != "":
 		done, reason, url := planConfiguredSyncRemote(&plan, syncRemote)
 		if done {
 			return plan
 		}
 		// Cloning is off the table; purely local recovery is not.
 		unusableRemoteReason, unusableRemoteURL = reason, url
-	} else if originPlan, ok := gitOriginSyncPlan(plan); ok {
-		return originPlan
+	default:
+		if originPlan, ok := gitOriginSyncPlan(plan); ok {
+			return originPlan
+		}
 	}
 
 	// On-disk recovery sources: a non-empty backup JSONL, then a git-tracked
@@ -1084,17 +1134,15 @@ func executeInitAction(ctx context.Context, plan BootstrapPlan, cfg *configfile.
 	}
 
 	prefix := inferPrefix(cfg)
-	dbName := cfg.GetDoltDatabase()
 
-	s, err := newDoltStore(ctx, &dolt.Config{
-		Path:            doltserver.ResolveDoltDir(plan.BeadsDir),
-		Database:        dbName,
-		CreateIfMissing: true,
-		AutoStart:       true,
-		BeadsDir:        plan.BeadsDir,
-	})
+	s, heldAt, err := openBootstrapStore(ctx, plan, cfg)
 	if err != nil {
 		return fmt.Errorf("create database: %w", err)
+	}
+	if heldAt != "" {
+		fmt.Fprintf(os.Stderr, "Database %s already exists on the Dolt server at %s; bd bootstrap did not create another\n",
+			remedy.PrintedValue(cfg.GetDoltDatabase()), remedy.PrintedValue(heldAt))
+		return nil
 	}
 	defer func() { _ = s.Close() }()
 
@@ -1240,15 +1288,15 @@ func bootstrapMissingServerDBRefusal(dbName, location string, probeErr error) er
 
 func executeRestoreAction(ctx context.Context, plan BootstrapPlan, cfg *configfile.Config) error {
 	prefix := inferPrefix(cfg)
-	dbName := cfg.GetDoltDatabase()
 
-	s, err := newDoltStore(ctx, &dolt.Config{
-		Path:            doltserver.ResolveDoltDir(plan.BeadsDir),
-		Database:        dbName,
-		CreateIfMissing: true,
-		AutoStart:       true,
-		BeadsDir:        plan.BeadsDir,
-	})
+	storeCfg, err := bootstrapStoreConfig(ctx, plan.BeadsDir, cfg)
+	if err != nil {
+		return fmt.Errorf("create database: %w", err)
+	}
+	if storeCfg.ServerMode {
+		return bootstrapServerRestoreRefusal(plan, cfg, storeCfg)
+	}
+	s, err := newDoltStore(ctx, storeCfg)
 	if err != nil {
 		return fmt.Errorf("create database: %w", err)
 	}
@@ -1272,17 +1320,15 @@ func executeRestoreAction(ctx context.Context, plan BootstrapPlan, cfg *configfi
 
 func executeJSONLImportAction(ctx context.Context, plan BootstrapPlan, cfg *configfile.Config) error {
 	prefix := inferPrefix(cfg)
-	dbName := cfg.GetDoltDatabase()
 
-	s, err := newDoltStore(ctx, &dolt.Config{
-		Path:            doltserver.ResolveDoltDir(plan.BeadsDir),
-		Database:        dbName,
-		CreateIfMissing: true,
-		AutoStart:       true,
-		BeadsDir:        plan.BeadsDir,
-	})
+	s, heldAt, err := openBootstrapStore(ctx, plan, cfg)
 	if err != nil {
 		return fmt.Errorf("create database: %w", err)
+	}
+	if heldAt != "" {
+		fmt.Fprintf(os.Stderr, "Database %s already exists on the Dolt server at %s; bd bootstrap did not import %s into it\n",
+			remedy.PrintedValue(cfg.GetDoltDatabase()), remedy.PrintedValue(heldAt), remedy.PrintedValue(plan.JSONLFile))
+		return nil
 	}
 	defer func() { _ = s.Close() }()
 
@@ -1305,6 +1351,162 @@ func executeJSONLImportAction(ctx context.Context, plan BootstrapPlan, cfg *conf
 	wireBootstrapDoltRemote(ctx, s, plan)
 	fmt.Fprintf(os.Stderr, "Imported %d issues from %s\n", count, plan.JSONLFile)
 	return nil
+}
+
+// bootstrapStoreConfig is the config of the store bd bootstrap's init,
+// restore and jsonl-import actions open: beadsDir's database, created when it
+// is missing, in the store every later command in beadsDir opens. Where the
+// workspace's own metadata selects a Dolt server (bootstrapOpensServer), that
+// is the workspace's server, reached as the CLI's own store reaches it
+// (resolveDoltServerConnection: its host, the port doltserver.ResolveEndpoint
+// resolves, its socket and credentials) under the CLI's auto-start policy
+// (dolt.ApplyCLIAutoStart). Elsewhere it is the embedded store, as before.
+func bootstrapStoreConfig(ctx context.Context, beadsDir string, cfg *configfile.Config) (*dolt.Config, error) {
+	storeCfg := &dolt.Config{
+		Path:            doltserver.ResolveDoltDir(beadsDir),
+		Database:        cfg.GetDoltDatabase(),
+		CreateIfMissing: true,
+		AutoStart:       true,
+		BeadsDir:        beadsDir,
+	}
+	if !bootstrapOpensServer(beadsDir) {
+		return storeCfg, nil
+	}
+	storeCfg.ServerMode = true
+	if err := resolveDoltServerConnection(ctx, beadsDir, cfg, storeCfg); err != nil {
+		return nil, err
+	}
+	dolt.ApplyCLIAutoStart(beadsDir, storeCfg)
+	return storeCfg, nil
+}
+
+// bootstrapOpensServer reports whether the store every later command in
+// beadsDir opens is a plain Dolt server: whether beadsDir's own metadata.json
+// selects one (IsDoltServerMode, the predicate workspace discovery and the
+// bootstrap planner use). Shared-server mode named only in a config.yaml
+// (dolt.shared-server) while metadata.json does not select server mode keeps
+// the embedded actions: discovery does not count that mode, so later
+// commands find the workspace only through the .beads/embeddeddolt those
+// actions create. A workspace with no metadata.json of its own keeps the
+// embedded store, as does a configuration bd bootstrap took from an
+// enclosing workspace (findParentConfig): no later command in beadsDir reads
+// it. A proxied-server workspace keeps the embedded path too; the factories
+// refuse a plain server store there (errProxiedStoreUnrouted) before they
+// consult server mode.
+func bootstrapOpensServer(beadsDir string) bool {
+	own, err := configfile.LoadForDiscovery(beadsDir)
+	if err != nil || own == nil || own.IsDoltProxiedServerMode() {
+		return false
+	}
+	return own.IsDoltServerMode()
+}
+
+// openBootstrapStore opens the store of bd bootstrap's init and jsonl-import
+// actions (bootstrapStoreConfig). On a Dolt server it first asks whether the
+// server already holds the database (bootstrapServerHolds); when it does, it
+// opens nothing and returns where. The plan can settle on those actions with
+// nothing on this machine tying that database to the workspace: a fresh clone
+// matches it on the server by name alone, and a workspace with no project_id
+// does not look for it there at all. bootstrap never writes a fresh database's
+// prefix, or a tracked issues.jsonl, into a database the server already holds.
+func openBootstrapStore(ctx context.Context, plan BootstrapPlan, cfg *configfile.Config) (s storage.DoltStorage, heldAt string, err error) {
+	storeCfg, err := bootstrapStoreConfig(ctx, plan.BeadsDir, cfg)
+	if err != nil {
+		return nil, "", err
+	}
+	if storeCfg.ServerMode {
+		location, held, err := bootstrapServerHolds(plan.BeadsDir, storeCfg)
+		if err != nil {
+			return nil, "", err
+		}
+		if held {
+			return nil, location, nil
+		}
+		// bd bootstrap is a skip-store command, so PersistentPreRunE records
+		// no version witness for it (trackBdVersion), and a server workspace
+		// whose local Dolt root holds data and no witness is refused as a
+		// legacy one by every later command, bd bootstrap included. The open
+		// below populates that root when it starts bd's own server there,
+		// and it does so first (dolt init), so an open that then fails or is
+		// interrupted leaves the root populated too. The witness is recorded
+		// before the open, as PersistentPreRunE records it before every other
+		// command's; bootstrap's own legacy guard has admitted the workspace.
+		recordCloneVersionWitness(plan.BeadsDir)
+	}
+	s, err = newDoltStore(ctx, storeCfg)
+	return s, "", err
+}
+
+// bootstrapServerHolds reports whether the Dolt server storeCfg dials
+// already holds storeCfg.Database, and names that server. It asks over the
+// store's transport (dolt.ResolveSocketTransport), as the user and with the
+// password the store presents (resolveDoltServerConnection filled them, a
+// credential command's token included), so the answer is about the server and
+// the database the action would write. A server that cannot be dialed is not
+// known to hold it: the store's open then starts bd's own server or reports
+// that server, as every later command's does. One that answers and cannot
+// list its databases is an error, as it is for the store's open. With no
+// address nothing is dialed, and under BEADS_TEST_MODE=1 neither is a
+// production port (dolt.TestModeRefusesPort).
+func bootstrapServerHolds(beadsDir string, storeCfg *dolt.Config) (location string, held bool, err error) {
+	if storeCfg.ServerPort <= 0 && storeCfg.ServerSocket == "" {
+		return "", false, nil
+	}
+	if err := dolt.TestModeRefusesPort(beadsDir, storeCfg.ServerPort); err != nil {
+		return "", false, err
+	}
+	probe := bootstrapServerProbeConfig{
+		socket:   dolt.ResolveSocketTransport(storeCfg.ServerSocket, storeCfg.ServerHost, storeCfg.ServerPort, 500*time.Millisecond),
+		host:     storeCfg.ServerHost,
+		port:     storeCfg.ServerPort,
+		user:     storeCfg.ServerUser,
+		pass:     storeCfg.ServerPassword,
+		database: storeCfg.Database,
+		tls:      storeCfg.ServerTLS,
+	}
+	location = probe.serverLocation()
+	result := checkBootstrapServerDB(probe)
+	if result.Reachable && result.Err != nil {
+		return location, false, fmt.Errorf("could not check whether the Dolt server at %s holds database %s: %w",
+			remedy.PrintedValue(location), remedy.PrintedValue(storeCfg.Database), remedy.PrintedError(result.Err))
+	}
+	return location, result.Exists, nil
+}
+
+// bootstrapServerRestoreRefusal is bd bootstrap's restore action in a
+// workspace whose store is a Dolt server (bootstrapOpensServer), storeCfg
+// being that store's config. The action creates the database and then
+// restores the backup over it without --force, which Dolt refuses ("database
+// already exists"), so on a server it would leave an empty database behind,
+// where every later command, and every bootstrap rerun, would take it for the
+// real one. It refuses before anything is created. When the server already
+// holds the database (bootstrapServerHolds), it says so and names no
+// --force restore, which would replace that database's current contents.
+// Otherwise it names the server as later commands resolve it
+// (bootstrapEndpoint) and the restore command to run once the database
+// exists there.
+func bootstrapServerRestoreRefusal(plan BootstrapPlan, cfg *configfile.Config, storeCfg *dolt.Config) error {
+	heldAt, held, err := bootstrapServerHolds(plan.BeadsDir, storeCfg)
+	if err != nil {
+		return fmt.Errorf("restore from backup: %w", err)
+	}
+	if held {
+		return fmt.Errorf("database %s already exists on the Dolt server at %s; bd bootstrap did not restore %s over it "+
+			"(a 'bd backup restore --force' would replace the database's current contents with the backup's)",
+			remedy.PrintedValue(cfg.GetDoltDatabase()), remedy.PrintedValue(heldAt), remedy.PrintedValue(plan.BackupDir))
+	}
+	location := bootstrapEndpoint(plan.BeadsDir, cfg).Location()
+	dir, note := remedy.CommandArg(runtime.GOOS, plan.BackupDir, "<dir>")
+	msg := fmt.Sprintf("bd bootstrap does not restore a backup into a Dolt server; nothing was created on the Dolt server at %s.\n"+
+		"To restore the Dolt backup there, run 'bd backup restore --force %s'%s once database %s exists on that server "+
+		"(see init-missing-server-db in docs/recovery/init-safety.md)",
+		remedy.PrintedValue(location), dir, note, remedy.PrintedValue(cfg.GetDoltDatabase()))
+	tracked := filepath.Join(plan.BeadsDir, "issues.jsonl")
+	if _, err := os.Stat(tracked); err == nil {
+		msg += fmt.Sprintf("; to import %s instead, move %s aside and re-run 'bd bootstrap'",
+			remedy.PrintedValue(tracked), remedy.PrintedValue(plan.BackupDir))
+	}
+	return errors.New(msg)
 }
 
 func executeSyncAction(ctx context.Context, plan BootstrapPlan, cfg *configfile.Config) error {
@@ -1376,6 +1578,13 @@ func executeSyncAction(ctx context.Context, plan BootstrapPlan, cfg *configfile.
 			return fmt.Errorf("clone from %s succeeded, but the database needs %d schema %s (v%d -> v%d) that bd will not auto-apply to a remote-backed database (#4259)",
 				remedy.PrintedValue(plan.SyncRemote), gateErr.Pending, unit, gateErr.CurrentVersion, gateErr.LatestVersion)
 		}
+		// A Dolt below bd's minimum (the server the clone landed on, or the
+		// dolt binary the open would start one with) refuses every later
+		// command the same way, so this is no missing-wisp-table warning:
+		// report it rather than a usable workspace.
+		if errors.Is(err, doltversion.ErrBelowRequiredMin) {
+			return fmt.Errorf("open the database cloned from %s: %w", remedy.PrintedValue(plan.SyncRemote), err)
+		}
 		// Non-fatal: wisp tables will be created on the next command that
 		// opens the store. Warn so the user knows to retry if they hit
 		// "table not found: wisp_*" errors.
@@ -1422,13 +1631,26 @@ func printInitJoinGuidance(w io.Writer, e *schema.RemoteMigrateGateError) {
 	if e.Decision != "shared-no-remote" {
 		return
 	}
+	// GH#6656: a proxied front door refuses the bare verb, so a refusal
+	// marked proxied names the forced form. Defensive today: the only caller
+	// is init's non-proxied path, which opens through newDoltStore (that
+	// refuses a proxied config with errProxiedStoreUnrouted, and proxied init
+	// returns from runInitProxiedServer before it), and only the uow provider
+	// sets Proxied. So no refusal that reaches here is marked. The branch
+	// keeps the guidance from naming the refused bare verb if a proxied open
+	// ever does. It keys on the refusing open, not on the workspace the
+	// guidance points the operator at, whose mode is unknown here.
+	consent := schema.SharedConsentCommand
+	if e.Proxied {
+		consent = schema.SharedConsentCommandForced
+	}
 	fmt.Fprintf(w,
 		"\n  This workspace was NOT created — bd init stopped before writing\n"+
 			"  .beads/metadata.json, so `%s` cannot be run from here yet.\n"+
 			"  Either run it from a workspace already set up against this server, or\n"+
 			"  join and migrate in one step once every client is upgraded:\n"+
 			"        %s=1 bd init …\n",
-		schema.SharedConsentCommand, schema.AllowRemoteMigrateEnv)
+		consent, schema.AllowRemoteMigrateEnv)
 }
 
 // printBootstrapRemoteBehindGuidance explains a remote-migrate gate refusal in
@@ -1457,6 +1679,27 @@ func printBootstrapRemoteBehindGuidance(w io.Writer, e *schema.RemoteMigrateGate
 			"      then other machines re-run `bd bootstrap` to adopt the migrated database.\n"+
 			"    • Another machine is the designated migrator: wait for it to push, then\n"+
 			"      re-run `bd bootstrap`, or keep using a bd version that matches the remote.\n\n")
+}
+
+// doctorEnsureGitignoreForBeadsDir is the seam tests use to make the
+// .beads/.gitignore ensure step fail without a hostile mount (mirrors
+// doctorFindOrphanedIssues in orphans.go).
+var doctorEnsureGitignoreForBeadsDir = doctor.EnsureGitignoreForBeadsDir
+
+// ensureBeadsGitignore runs the .beads/.gitignore ensure step shared by
+// bootstrap and connect. A permission-only failure downgrades to a warning:
+// ErrGitignorePermissions means every required pattern is already in place
+// and only the 0600 tightening failed (chmod-hostile mount, file owned by
+// another user), which is not worth aborting over (#6225) — bd init already
+// treats this step as non-fatal. Any other failure — patterns that could
+// not be written, an unreadable file — is returned unchanged.
+func ensureBeadsGitignore(beadsDir string) error {
+	err := doctorEnsureGitignoreForBeadsDir(beadsDir)
+	if errors.Is(err, doctor.ErrGitignorePermissions) {
+		WarnError("%v", err)
+		return nil
+	}
+	return err
 }
 
 // finalizeSyncedBootstrap writes metadata.json and config.yaml after a
@@ -1489,10 +1732,10 @@ func finalizeSyncedBootstrap(beadsDir, syncRemote string, cfg *configfile.Config
 		return fmt.Errorf("write metadata.json: %w", err)
 	}
 
-	if err := createConfigYaml(beadsDir, false, ""); err != nil {
+	if err := createConfigYaml(beadsDir); err != nil {
 		return fmt.Errorf("create config.yaml: %w", err)
 	}
-	if err := doctor.EnsureGitignoreForBeadsDir(beadsDir); err != nil {
+	if err := ensureBeadsGitignore(beadsDir); err != nil {
 		return fmt.Errorf("ensure .beads/.gitignore: %w", err)
 	}
 
@@ -1652,6 +1895,17 @@ func cloneViaServer(ctx context.Context, remoteURL, dbName string, ep bootstrapS
 			remedy.PrintedValue(ep.serverLocation()), remedy.PrintedError(err))
 	}
 
+	// Refuse a server older than bd's minimum before DOLT_CLONE writes a
+	// database to it that every later open would refuse, as the store's own
+	// open checks before it reads or writes (dolt.requireServerDoltVersion).
+	subject := "dolt sql-server at " + remedy.PrintedValue(ep.serverLocation())
+	if err := doltversion.CheckServer(cloneCtx, db, subject, func(err error) {
+		debug.Logf("bootstrap: could not determine the version of %s; not checking it against the required minimum %s: %v\n",
+			subject, doltversion.RequiredMin, remedy.PrintedError(err))
+	}); err != nil {
+		return err
+	}
+
 	if err := versioncontrolops.DoltClone(cloneCtx, db, remoteURL, dbName, os.Getenv("DOLT_REMOTE_USER")); err != nil {
 		return fmt.Errorf("clone from remote via server: %w", err)
 	}
@@ -1795,6 +2049,13 @@ func outranksMetadataPort(dial *doltserver.Config) bool {
 // When nothing names one it is 0, never 3307: the store opens no such port
 // either, and refuses the unresolved port instead (initServerCloneEndpoint).
 func initServerClonePort(beadsDir string, cfg *configfile.Config) int {
+	port, _ := initServerClonePortAndSource(beadsDir, cfg)
+	return port
+}
+
+// initServerClonePortAndSource is initServerClonePort with the source the
+// store records for that port.
+func initServerClonePortAndSource(beadsDir string, cfg *configfile.Config) (int, doltserver.PortSource) {
 	host := configfile.DefaultDoltServerHost
 	if cfg != nil {
 		host = cfg.GetDoltServerHost()
@@ -1806,15 +2067,19 @@ func initServerClonePort(beadsDir string, cfg *configfile.Config) int {
 		storeCfg.ServerPort, storeCfg.ServerPortSource, storeCfg.ServerPortSharedServer, storeCfg.ServerPortResolved = initStoreServerPort(beadsDir, host)
 	}
 	dolt.ResolveServerPort(storeCfg)
-	return storeCfg.ServerPort
+	return storeCfg.ServerPort, storeCfg.ServerPortSource
 }
 
 // initServerCloneEndpoint is the endpoint bd init clones into when it clones
-// through a server: cfg's on initServerClonePort's port. With neither a port
+// through a server: cfg's on initServerClonePort's port, over the transport
+// init's store dials there (initCloneSocketTransport): TCP at that port when
+// cfg's unix socket does not answer and TCP does, as the store falls back to
+// it (a DSN that names the socket dials it alone). With neither a port
 // nor a socket there is nothing to dial, and the error wraps
 // dolt.ErrUnresolvedServerPort, as init's store open would refuse. Under
-// BEADS_TEST_MODE=1 a production port is refused too, as New's test-mode
-// guard would never have let the store dial it (dolt.TestModeRefusesPort).
+// BEADS_TEST_MODE=1 a production port is refused too, before anything is
+// probed, as New's test-mode guard would never have let the store dial it
+// (dolt.TestModeRefusesPort).
 func initServerCloneEndpoint(beadsDir string, cfg *configfile.Config) (bootstrapServerProbeConfig, error) {
 	port := initServerClonePort(beadsDir, cfg)
 	ep := serverDialEndpoint(cfg, port)
@@ -1824,6 +2089,7 @@ func initServerCloneEndpoint(beadsDir string, cfg *configfile.Config) (bootstrap
 	if err := dolt.TestModeRefusesPort(beadsDir, port); err != nil {
 		return ep, err
 	}
+	ep.socket = initCloneSocketTransport(ep.socket, ep.host, ep.port)
 	return ep, nil
 }
 
@@ -1842,11 +2108,14 @@ func cloneViaCLI(ctx context.Context, beadsDir, remoteURL, dbName string) error 
 }
 
 // recordCloneVersionWitness records this binary in beadsDir's version
-// witness (.local_version) when there is none, after bootstrap cloned into
-// the workspace's local Dolt root. A server workspace whose .beads/dolt holds
-// data and no witness is refused as a legacy (pre-1.0) one by every later
-// command (guardLegacyUpgradeWorkspace); this binary created that root, after
-// the guard admitted the workspace, so the witness says what is true. An
+// witness (.local_version) when there is none, where bootstrap writes the
+// workspace's local Dolt root: after the sync action cloned into it, and
+// before the init and jsonl-import actions open a server store, which
+// populates it when it starts bd's own server there (openBootstrapStore). A
+// server workspace whose .beads/dolt holds data and no witness is refused as
+// a legacy (pre-1.0) one by every later command
+// (guardLegacyUpgradeWorkspace); this binary writes that root, after the
+// guard admitted the workspace, so the witness says what is true. An
 // existing witness is left alone: it is the one-shot upgrade signal
 // (trackBdVersion).
 func recordCloneVersionWitness(beadsDir string) {
@@ -1906,9 +2175,14 @@ func isNonInteractiveBootstrap(flagValue bool) bool {
 // parent workspace does. Returns nil if no parent config is found. A malformed
 // or unreadable ancestor metadata file is authoritative and returned as an error;
 // bootstrap must not skip it and select a more distant workspace or defaults.
-// An ancestor holding the graph format marker without metadata it can read is
-// a graph workspace, refused like one whose metadata declares graph_mode,
-// rather than skipped or reported as a metadata load failure.
+//
+// The walk ends at the home directory: $HOME, or the account home
+// (beads.IsAccountHomeDir) when $HOME points elsewhere. The account home's
+// .beads is the user-global directory that workspace discovery passes over
+// (GH#4402), not an enclosing workspace, so it is not examined either, and a
+// project under the home directory does not inherit its database name or
+// server. Only when the home directory is itself a repository root (a
+// dotfiles repository) is its .beads that repository's own, and examined.
 func findParentConfig(beadsDir string) (*configfile.Config, error) {
 	// Start from the parent of beadsDir's enclosing directory.
 	// beadsDir is typically "<project>/.beads", so we start from <project>'s parent.
@@ -1924,11 +2198,14 @@ func findParentConfig(beadsDir string) (*configfile.Config, error) {
 	origin := utils.CanonicalizePath(filepath.Dir(beadsDir))
 	walk := beads.NewAncestorDirWalk(start, origin)
 	for dir, ok := walk.Next(); ok; dir, ok = walk.Next() {
+		// GH#4402: the user-global ~/.beads is no parent workspace; the walk
+		// ends without examining it.
+		atAccountHome := beads.IsAccountHomeDir(dir)
+		if atAccountHome && !isGitWorkTreeRoot(dir) {
+			break
+		}
 		candidate := filepath.Join(dir, ".beads")
 		cfg, err := configfile.LoadForDiscovery(candidate)
-		if (err != nil || cfg == nil) && hasGraphFormatMarker(candidate) {
-			return nil, &configfile.UnsupportedWorkspaceFormatError{BeadsDir: candidate, FormatMarker: true}
-		}
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", configfile.ConfigPath(candidate), err)
 		}
@@ -1942,8 +2219,8 @@ func findParentConfig(beadsDir string) (*configfile.Config, error) {
 			return cfg, nil
 		}
 
-		// Don't search above $HOME
-		if homeDir != "" && dir == homeDir {
+		// Don't search above the home directory
+		if atAccountHome || (homeDir != "" && dir == homeDir) {
 			break
 		}
 

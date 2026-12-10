@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/steveyegge/beads/internal/github"
@@ -29,6 +31,12 @@ func TestGitHubConfigToEnvVar_PushAssignee(t *testing.T) {
 // github.push_assignee: with it off an assignee-only change is invisible to
 // the dedup hash and comparator; with it on the change is pushed.
 func TestBuildGitHubPushHooks_PushAssignee(t *testing.T) {
+	// Init reads the configured repository from GitHub; serve it locally.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"name":"r","full_name":"o/r"}`))
+	}))
+	defer srv.Close()
+	t.Setenv("GITHUB_API_URL", srv.URL)
 	t.Setenv("GITHUB_TOKEN", "test-token")
 	t.Setenv("GITHUB_PUSH_ASSIGNEE", "")
 

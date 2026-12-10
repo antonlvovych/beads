@@ -21,6 +21,18 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
 
+# Git exports its repository-local variables (GIT_DIR, GIT_WORK_TREE,
+# GIT_INDEX_FILE, ...) into hooks, and from a linked worktree GIT_DIR names
+# that worktree's admin directory. Anything the suite runs that makes its own
+# repository (a test calling `git init` and `git commit` in a temp dir) would
+# inherit it and write into the pushing repository instead: core.bare=true, a
+# test identity in its config, and "init" commits on the pushed branch. Scrub
+# them so git finds the repository from the working directory, as it does for
+# a run outside a hook.
+for git_var in $(git rev-parse --local-env-vars); do
+  unset "$git_var"
+done
+
 bazel_bin="${BAZEL:-bazel}"
 make_bin="${MAKE:-make}"
 mode="${BD_PREPUSH_SUITE:-auto}"

@@ -29,9 +29,10 @@ func assigneeTestIssue() *types.Issue {
 	}
 }
 
-// preAssigneePushHash is PushContentHash(assigneeTestIssue()) computed on main
-// before github.push_assignee was added.
-const preAssigneePushHash = "5638d81250add127fa91b24bb6bfbfa44b76fda5df19cee47d585d47ac0c830a"
+// preAssigneePushHash is PushContentHash(assigneeTestIssue()) as main computes
+// it without github.push_assignee (main's versioned hash, #7933), so the
+// flag-off path provably leaves every recorded push hash alone.
+const preAssigneePushHash = "fba2de040890ac6601e3eaf555481ff5ca30485dd34ffb92a241c93d50ffd1f3"
 
 func pushAssigneeConfig() *MappingConfig {
 	config := DefaultMappingConfig()
@@ -303,6 +304,12 @@ func (s *configStore) GetConfig(_ context.Context, key string) (string, error) {
 }
 
 func TestTrackerInit_PushAssignee(t *testing.T) {
+	// Init reads the configured repository from GitHub; serve it locally.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"name":"repo","full_name":"owner/repo"}`))
+	}))
+	defer srv.Close()
+	t.Setenv("GITHUB_API_URL", srv.URL)
 	t.Setenv("GITHUB_TOKEN", "test-token")
 	t.Setenv("GITHUB_PUSH_ASSIGNEE", "")
 	base := map[string]string{"github.owner": "owner", "github.repo": "repo"}

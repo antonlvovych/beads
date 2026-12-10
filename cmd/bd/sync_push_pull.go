@@ -606,10 +606,7 @@ func runGitHubPush(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("initializing GitHub tracker: %w", err)
 	}
 
-	engine := tracker.NewEngine(gt, store, currentActor())
-	engine.OnMessage = func(msg string) { fmt.Println("  " + msg) }
-	engine.OnWarning = func(msg string) { fmt.Fprintf(os.Stderr, "Warning: %s\n", msg) }
-	engine.PushHooks = buildGitHubPushHooks(gt)
+	engine := newGitHubEngine(gt, os.Stdout)
 
 	opts := tracker.SyncOptions{
 		Push:     true,
@@ -623,16 +620,15 @@ func runGitHubPush(cmd *cobra.Command, args []string) error {
 	}
 
 	// Relationship push pass, matching `bd github sync`: converge beads
-	// parent-child links (any parent type) and "blocks" dependencies among
-	// the requested issues into GitHub sub-issues and issue dependencies.
+	// epic/child links and "blocks" dependencies among the requested issues
+	// into GitHub sub-issues and issue dependencies.
 	warnLink := func(msg string) { fmt.Fprintf(os.Stderr, "Warning: %s\n", msg) }
 	linksPushed := pushGitHubDependencyLinks(ctx, gt, store, opts, dryRun, os.Stdout, warnLink)
-	if linksPushed > 0 && !jsonOutput {
-		if dryRun {
-			fmt.Printf("Would sync %d relationship links\n", linksPushed)
-		} else {
-			fmt.Printf("✓ Synced %d relationship links\n", linksPushed)
-		}
+	// Under --dry-run PushLinks counts planned links in Created, so this line
+	// would affirm writes that never happened; the `bd github sync` twin gates
+	// it the same way.
+	if linksPushed > 0 && !dryRun && !jsonOutput {
+		fmt.Printf("✓ Synced %d relationship links\n", linksPushed)
 	}
 
 	outputSyncResult(result, dryRun)
@@ -669,10 +665,8 @@ func runGitHubPull(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("initializing GitHub tracker: %w", err)
 	}
 
-	engine := tracker.NewEngine(gt, store, currentActor())
+	engine := newGitHubEngine(gt, os.Stdout)
 	engine.PullHooks = buildGitHubPullHooks(ctx)
-	engine.OnMessage = func(msg string) { fmt.Println("  " + msg) }
-	engine.OnWarning = func(msg string) { fmt.Fprintf(os.Stderr, "Warning: %s\n", msg) }
 
 	result, err := engine.Sync(ctx, tracker.SyncOptions{
 		Pull:     true,

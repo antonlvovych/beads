@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"runtime"
 	"strings"
 	"time"
 
@@ -20,6 +21,27 @@ import (
 	"github.com/steveyegge/beads/internal/validation"
 	"github.com/steveyegge/beads/issueops"
 )
+
+// sessionEnvVars are the environment variables `bd close` and
+// `bd update -s closed` read a session ID from when --session is not given,
+// in precedence order. CLAUDE_SESSION_ID is bd's own name for it and stays
+// first, so an environment that sets it on purpose keeps its value.
+// CLAUDE_CODE_SESSION_ID is the name Claude Code itself exports to the
+// commands it runs (beads#5450); without it closed_by_session stays empty
+// under Claude Code unless a hook copies one variable to the other.
+var sessionEnvVars = []string{"CLAUDE_SESSION_ID", "CLAUDE_CODE_SESSION_ID"}
+
+// ambientSession returns the session ID the environment carries and the name
+// of the variable it came from. Both are empty when no variable is set; a
+// variable set to the empty string counts as unset.
+func ambientSession() (session, envVar string) {
+	for _, name := range sessionEnvVars {
+		if value := os.Getenv(name); value != "" {
+			return value, name
+		}
+	}
+	return "", ""
+}
 
 var closeCmd = &cobra.Command{
 	Use:     "close [id...]",
@@ -101,7 +123,7 @@ in the molecule for you; add --no-auto to only show it.`,
 
 		session, _ := cmd.Flags().GetString("session")
 		if session == "" {
-			session = os.Getenv("CLAUDE_SESSION_ID")
+			session, _ = ambientSession()
 		}
 
 		ctx := rootCtx
@@ -219,8 +241,10 @@ in the molecule for you; add --no-auto to only show it.`,
 
 			// Open children only survive to here when --force waived the
 			// engine's refusal. Say so, so orphaned children are never silent.
+			// The ID is the store's, printed ahead of --continue's hint, so it
+			// is named as the lines around that hint name it.
 			if res.OpenChildren > 0 {
-				fmt.Fprintf(os.Stderr, "warning: closing %s with %d open child issue(s) still active\n", id, res.OpenChildren)
+				fmt.Fprintf(os.Stderr, "warning: closing %s with %d open child issue(s) still active\n", printedIssueID(id), res.OpenChildren)
 			}
 
 			activeStore := results[i].Store
@@ -290,7 +314,7 @@ in the molecule for you; add --no-auto to only show it.`,
 					closedIssues = append(closedIssues, newClosedIssueJSON(closedIssue, res.AutoClosedMolecule, res.MoleculeAutoCloseRefusal))
 				}
 			} else {
-				debug.PrintNormal("%s Closed %s: %s\n", ui.RenderPass("✓"), formatFeedbackID(id, issueTitleOrEmpty(issue)), reason)
+				debug.PrintNormal("%s Closed %s: %s\n", ui.RenderPass("✓"), printedFeedbackID(id, issueTitleOrEmpty(issue)), reason)
 			}
 		}
 
@@ -325,10 +349,7 @@ in the molecule for you; add --no-auto to only show it.`,
 						"unblocked": unblocked,
 					})
 				}
-				fmt.Printf("\nNewly unblocked:\n")
-				for _, issue := range unblocked {
-					fmt.Printf("  • %s (P%d)\n", formatFeedbackID(issue.ID, issue.Title), issue.Priority)
-				}
+				printNewlyUnblocked(unblocked)
 			}
 		}
 
@@ -384,6 +405,9 @@ in the molecule for you; add --no-auto to only show it.`,
 			if claimedNext != nil {
 				claimedNextIssue = claimedNext.Issue
 				mutatedStores[postCloseStore] = append(mutatedStores[postCloseStore], claimedNextIssue.ID)
+				// After the close rows above; the claim returns no pre-image,
+				// so the sidecar records its post-state (GH#6146).
+				audit.LogClaimed(claimedNextIssue.ID, currentActor(), string(claimedNextIssue.Status), claimedNextIssue.Assignee)
 				if !jsonOutput {
 					debug.PrintNormal("%s Auto-claimed next ready issue: %s (P%d)\n", ui.RenderPass("✓"), formatFeedbackID(claimedNextIssue.ID, claimedNextIssue.Title), claimedNextIssue.Priority)
 				}
@@ -540,7 +564,7 @@ func init() {
 	closeCmd.Flags().Bool("no-auto", false, "With --continue, show next step but don't claim it")
 	closeCmd.Flags().Bool("suggest-next", false, "Show newly unblocked issues after closing")
 	closeCmd.Flags().Bool("claim-next", false, "Automatically claim the next highest priority available issue")
-	closeCmd.Flags().String("session", "", "Claude Code session ID (or set CLAUDE_SESSION_ID env var)")
+	closeCmd.Flags().String("session", "", "Claude Code session ID (or set CLAUDE_SESSION_ID or CLAUDE_CODE_SESSION_ID env var)")
 	// A8 (beads#4682): bypasses the N-id batch above for a single guarded close.
 	closeCmd.Flags().String("if-revision", "", ifRevisionFlagHelp)
 	closeCmd.ValidArgsFunction = issueIDCompletion
@@ -771,15 +795,39 @@ func closeBeadGateGetter(gateStore storage.DoltStorage) issueGetter {
 // or why a completed root stayed open. It returns the closed root's id, or "".
 func reportMoleculeAutoClose(root *types.Issue, refusal string) string {
 	if refusal != "" {
-		fmt.Fprintf(os.Stderr, "Warning: could not auto-close completed molecule: %s\n", refusal)
+		warnMoleculeAutoCloseRefusal(refusal)
 	}
 	if root == nil {
 		return ""
 	}
 	if !jsonOutput {
-		debug.PrintNormal("%s Auto-closed completed molecule %s\n", ui.RenderPass("✓"), formatFeedbackID(root.ID, root.Title))
+		debug.PrintNormal("%s Auto-closed completed molecule %s\n", ui.RenderPass("✓"), printedFeedbackID(root.ID, root.Title))
 	}
 	return root.ID
+}
+
+// warnMoleculeAutoCloseRefusal warns, on both routes, that a completed
+// molecule's root refused its auto-close. The refusal is the sentence the
+// refusing guard wrote (issueops.RefusedMoleculeAutoClose). It names the
+// root, and for a blocked root its blockers, as the store holds them, and
+// bd close --continue prints its hint after it. So the sentence is spelled
+// by remedy.PrintedValue: a carriage return, terminal escape or line feed in
+// an ID cannot redraw or split the hint, and an ordinary refusal prints as
+// before. A $(...) in an ID is still printed as it is, because the close
+// result carries only the sentence, not the IDs it names, so they cannot be
+// spelled one by one as printedIssueID spells an ID.
+func warnMoleculeAutoCloseRefusal(refusal string) {
+	fmt.Fprintf(os.Stderr, "Warning: could not auto-close completed molecule: %s\n", remedy.PrintedValue(refusal)) //nolint:gosec // G705: stderr, not a browser context
+}
+
+// printNewlyUnblocked prints bd close --suggest-next's list of the issues the
+// close unblocked, on both routes. The --continue hint follows it, so each
+// issue is named by printedFeedbackID.
+func printNewlyUnblocked(unblocked []*types.Issue) {
+	fmt.Printf("\nNewly unblocked:\n")
+	for _, issue := range unblocked {
+		fmt.Printf("  • %s (P%d)\n", printedFeedbackID(issue.ID, issue.Title), issue.Priority)
+	}
 }
 
 // closedIssueJSON is one entry of `bd close --json`'s list of closed issues:
@@ -828,7 +876,10 @@ func noticeUnservedMoleculeAutoClose(ctx context.Context, s storage.DoltStorage,
 		root, err = issueops.CompletedMolecule(ctx, reader, stepID)
 	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "note: %s was closed without its molecule auto-close (the server does not advertise %s), and its molecule could not be read: %v\n", stepID, token, err)
+		// The read error can name the store's root ID (issueops wraps it into
+		// "reading the steps of <root>"), so it is spelled by
+		// remedy.PrintedError like any error that repeats a value.
+		fmt.Fprintf(os.Stderr, "note: %s was closed without its molecule auto-close (the server does not advertise %s), and its molecule could not be read: %v\n", printedIssueID(stepID), token, remedy.PrintedError(err))
 		return
 	}
 	if root == nil || noted[root.ID] {
@@ -837,7 +888,11 @@ func noticeUnservedMoleculeAutoClose(ctx context.Context, s storage.DoltStorage,
 	if noted != nil {
 		noted[root.ID] = true
 	}
-	fmt.Fprintf(os.Stderr, "note: closing %s completed molecule %s, which this close did not auto-close: the server does not advertise %s, so the molecule's auto-close is the server's to run (bd close %s closes it)\n", stepID, root.ID, token, root.ID)
+	// The step and root IDs are the store's: the root goes into the bd close
+	// command as one shell word, or as a placeholder named escaped after it
+	// (remedy.CommandArg), and both are named as printedIssueID spells them.
+	rootArg, note := remedy.CommandArg(runtime.GOOS, root.ID, "<molecule-id>")
+	fmt.Fprintf(os.Stderr, "note: closing %s completed molecule %s, which this close did not auto-close: the server does not advertise %s, so the molecule's auto-close is the server's to run (bd close %s closes it)%s\n", printedIssueID(stepID), printedIssueID(root.ID), token, rootArg, note)
 }
 
 // advanceMoleculeDirect runs `bd close --continue` on the direct route through
